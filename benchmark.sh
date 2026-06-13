@@ -6,60 +6,70 @@
 
 set -euo pipefail
 
-SCHEDULERS=(
-    "default"
-    # Locality and scalability
-    # Keep tasks on same CPU
-    scx_beerland
-    # Interactive workloads
-    # Has some power saving
-    scx_bpfland
+# Each key is a unique label used for log filenames and CSV rows.
+# Each value is the full command (binary + any flags) to launch the scheduler.
+# An empty value means "no scheduler" (kernel default).
+declare -A SCHEDULERS=(
+    [default]=""
+    # Locality and scalability — keep tasks on same CPU
+    [scx_beerland]="scx_beerland"
+    # Interactive workloads with some power saving
+    [scx_bpfland]="scx_bpfland"
     # Power save (favor less performant cores)
-    scx_bpfland -s 20000 -m powersave -I 100 -t 100
+    [scx_bpfland_powersave]="scx_bpfland -s 20000 -m powersave -I 100 -t 100"
     # Uses gaming profile by default
-    scx_cake
-    # Batery saving
-    scx_cake --profile legacy
-    scx_central
+    [scx_cake]="scx_cake"
+    # Battery saving profile
+    [scx_cake_legacy]="scx_cake --profile legacy"
+    [scx_central]="scx_central"
     # Task-to-CPU locality
-    scx_cosmos
+    [scx_cosmos]="scx_cosmos"
     # Power efficiency (favor less performant cores)
-    scx_cosmos -m powersave
+    [scx_cosmos_powersave]="scx_cosmos -m powersave"
     # Fairness
-    scx_flash
-    # Power efficiency (favor less performant cores) (also forces idle cycle every 10ms)
-    scx_flash -m powersave -I 10000 -t 10000 -s 10000 -S 1000
-    scx_flatcg
+    [scx_flash]="scx_flash"
+    # Power efficiency (favor less performant cores, forces idle every 10ms)
+    [scx_flash_powersave]="scx_flash -m powersave -I 10000 -t 10000 -s 10000 -S 1000"
+    [scx_flatcg]="scx_flatcg"
     # No latency spikes
-    scx_flow
-    # Minimize latency spikes and keep good throughput
-    # Idle cores stay sleeping longer
-    scx_lavd
+    [scx_flow]="scx_flow"
+    # Minimize latency spikes, good throughput, idle cores sleep longer
+    [scx_lavd]="scx_lavd"
     # Sync with system power mode
-    scx_lavd --autopower
+    [scx_lavd_autopower]="scx_lavd --autopower"
     # Power save (prioritize efficient cores and threads)
-    scx_lavd --powersave
-    scx_layered
-    scx_mitosis
-    scx_nest
+    [scx_lavd_powersave]="scx_lavd --powersave"
+    [scx_layered]="scx_layered"
+    [scx_mitosis]="scx_mitosis"
+    [scx_nest]="scx_nest"
     # High cache locality and work conservation
-    scx_p2dq
-    scx_p2dq --sched-mod efficiency
-    scx_pair
+    [scx_p2dq]="scx_p2dq"
+    [scx_p2dq_efficiency]="scx_p2dq --sched-mod efficiency"
+    [scx_pair]="scx_pair"
     # Latency
-    scx_pandemonium
-    scx_prev
-    scx_qmap
-    scx_rlfifo
+    [scx_pandemonium]="scx_pandemonium"
+    [scx_prev]="scx_prev"
+    [scx_qmap]="scx_qmap"
+    [scx_rlfifo]="scx_rlfifo"
     # Latency
-    scx_rustland
+    [scx_rustland]="scx_rustland"
     # Tunable (how?)
-    scx_rusty
-    scx_simple
+    [scx_rusty]="scx_rusty"
+    [scx_simple]="scx_simple"
 )
 
+# Consistent iteration order: alphabetical, with "default" always first.
+SCHEDULER_ORDER=()
+{
+    SCHEDULER_ORDER+=("default")
+    while IFS= read -r label; do
+        [[ "$label" == "default" ]] && continue
+        SCHEDULER_ORDER+=("$label")
+    done < <(printf '%s\n' "${!SCHEDULERS[@]}" | sort)
+}
+
 NPROC=$(nproc)
-ITERATIONS=4
+ITERATIONS=5
 RESULTS_DIR="./scx_results_$(date +%Y%m%d_%H%M%S)"
 SUMMARY_FILE="$RESULTS_DIR/summary.csv"
 LOG_FILE="$RESULTS_DIR/full.log"
@@ -73,6 +83,15 @@ STOP_WAIT=2
 IDLE_SETTLE_TIME=15
 # How long to measure idle power draw
 IDLE_DURATION=30
+
+# Benchmark parameters — defined once so warmup and real runs always match.
+# Override these here and both warmup and benchmark change together.
+CPU_ARGS=(cpu run --cpu-max-prime=20000 --time=10)
+MEM_ARGS=(memory run --memory-block-size=4K --memory-total-size=32G)
+# thread-locks=4 spreads threads across multiple mutexes: enough contention to
+# be realistic, not so few that it collapses into a single-bottleneck queue.
+# Rule of thumb: ~NPROC/4, capped around 8. Adjust if your core count is high.
+THR_ARGS=(threads run --thread-locks=4 --time=10)
 
 # =============================================================================
 # Helpers
@@ -254,34 +273,40 @@ scheduler_exists() {
     command -v "$1" &>/dev/null
 }
 
+# Start a scheduler by label. Splits the stored command into binary + args,
+# resolves the binary to a full path (needed under nix-shell), then launches.
 start_scheduler() {
-    local sched="$1"
-    log "Starting $sched..."
+    local label="$1"
+    local cmd="${SCHEDULERS[$label]}"
+
+    read -ra cmd_parts <<<"$cmd"
+    local sched_bin_name="${cmd_parts[0]}"
+    local sched_args=("${cmd_parts[@]:1}")
 
     # Resolve the full path now (using the user's PATH, e.g. nix-shell's).
     # sudo runs with a stripped PATH and won't find nix-store binaries by name.
     local sched_bin
-    sched_bin=$(command -v "$sched") || {
-        log "WARNING: $sched not found in PATH — skipping."
+    sched_bin=$(command -v "$sched_bin_name") || {
+        log "WARNING: $sched_bin_name not found in PATH — skipping."
         return 1
     }
 
     # Run in a subshell and disown to prevent "Killed" messages in the main shell
-    (sudo "$sched_bin" &>/dev/null &)
+    log "Starting $label ($sched_bin_name ${sched_args[*]:-})..."
+    (sudo "$sched_bin" "${sched_args[@]}" &>/dev/null &)
     sleep "$SETTLE_TIME"
 
     # pgrep without -f matches against the process name, not the full path,
     # which is required under nix-shell for the same reason as pkill above.
-    if ! pgrep "$sched" >/dev/null; then
-        log "WARNING: $sched is not running — skipping."
+    if ! pgrep "$sched_bin_name" >/dev/null; then
+        log "WARNING: $sched_bin_name is not running after start — skipping."
         return 1
     fi
-    log "$sched started."
+    log "$label started."
     return 0
 }
 
-# Run sysbench ITERATIONS times and return the average metric.
-# A single warmup pass is performed by the caller before this is invoked.
+# Run the given sysbench args ITERATIONS times and return the average metric.
 # Usage: run_bench_avg <label> <sched_log> <sysbench_args...>
 run_bench_avg() {
     local label="$1"
@@ -347,8 +372,6 @@ run_bench_avg() {
     fi
 }
 
-# Add this function near your other helpers:
-
 idle_power_benchmark() {
     local idle_log="$1"
     drop_caches
@@ -394,16 +417,15 @@ idle_power_benchmark() {
     echo "$IDLE_WATTS"
 }
 
-# Run a single scheduler-level warmup covering all benchmark types.
-# This primes CPU caches, memory allocators, and the thread scheduler
-# once before any timed iterations begin.
+# Warmup driven from the same parameter arrays as the real benchmarks,
+# so they always stay in sync. Only the time/size is capped shorter.
 run_warmup() {
     local sched_log="$1"
     log "  [warmup] Single warmup pass across all benchmark types..."
     echo "=== WARMUP ===" >>"$sched_log"
-    sysbench cpu run --threads="$NPROC" --cpu-max-prime=20000 --time=5 >>"$sched_log" 2>&1
-    sysbench memory run --threads="$NPROC" --memory-block-size=4K --memory-total-size=4G >>"$sched_log" 2>&1
-    sysbench threads run --threads="$NPROC" --thread-locks=1 --time=5 >>"$sched_log" 2>&1
+    sysbench "${CPU_ARGS[@]}" --threads="$NPROC" --time=5 >>"$sched_log" 2>&1
+    sysbench "${MEM_ARGS[@]}" --threads="$NPROC" --memory-total-size=4G >>"$sched_log" 2>&1
+    sysbench "${THR_ARGS[@]}" --threads="$NPROC" --time=5 >>"$sched_log" 2>&1
     log "  [warmup] Done."
 }
 
@@ -439,28 +461,33 @@ main() {
     # Stop any stale scheduler once before the loop begins
     stop_all_schedulers
 
-    for SCHED in "${SCHEDULERS[@]}"; do
+    for LABEL in "${SCHEDULER_ORDER[@]}"; do
+        CMD="${SCHEDULERS[$LABEL]}"
+
         log "============================================================"
-        log "Scheduler: $SCHED"
+        log "Scheduler: $LABEL  (cmd: '${CMD:-<kernel default>}')"
         log "============================================================"
 
-        if [[ "$SCHED" == "default" ]]; then
+        if [[ -z "$CMD" ]]; then
             log "  Running baseline (no scx scheduler)..."
             # No scheduler to start; already stopped above (or after previous iteration)
         else
-            if ! scheduler_exists "$SCHED"; then
-                log "  Not found in PATH — skipping."
-                echo "$SCHED,,,,,,,NOT_FOUND" >>"$SUMMARY_FILE"
+            # Extract just the binary name for existence check
+            bin_name=$(echo "$CMD" | awk '{print $1}')
+
+            if ! scheduler_exists "$bin_name"; then
+                log "  $bin_name not found in PATH — skipping."
+                echo "$LABEL,,,,,,,,,NOT_FOUND" >>"$SUMMARY_FILE"
                 continue
             fi
 
-            if ! start_scheduler "$SCHED"; then
-                echo "$SCHED,,,,,,,FAILED_TO_START" >>"$SUMMARY_FILE"
+            if ! start_scheduler "$LABEL"; then
+                echo "$LABEL,,,,,,,,,FAILED_TO_START" >>"$SUMMARY_FILE"
                 continue
             fi
         fi
 
-        SCHED_LOG="$RESULTS_DIR/$SCHED.log"
+        SCHED_LOG="$RESULTS_DIR/${LABEL}.log"
 
         log "  --- Idle power draw for ${IDLE_SETTLE_TIME}+${IDLE_DURATION}s ---"
         IDLE_WATTS=$(idle_power_benchmark "$SCHED_LOG")
@@ -473,24 +500,18 @@ main() {
 
         # ── CPU ──────────────────────────────────────────────────────────────
         log "  --- CPU benchmarks ---"
-        CPU_1T=$(run_bench_avg "cpu 1t" "$SCHED_LOG" cpu run \
-            --threads=1 --cpu-max-prime=20000 --time=10)
-        CPU_NT=$(run_bench_avg "cpu ${NPROC}t" "$SCHED_LOG" cpu run \
-            --threads="$NPROC" --cpu-max-prime=20000 --time=10)
+        CPU_1T=$(run_bench_avg "cpu 1t" "$SCHED_LOG" "${CPU_ARGS[@]}" --threads=1)
+        CPU_NT=$(run_bench_avg "cpu ${NPROC}t" "$SCHED_LOG" "${CPU_ARGS[@]}" --threads="$NPROC")
 
         # ── Memory ───────────────────────────────────────────────────────────
         log "  --- Memory benchmarks ---"
-        MEM_1T=$(run_bench_avg "mem 1t" "$SCHED_LOG" memory run \
-            --threads=1 --memory-block-size=4K --memory-total-size=32G)
-        MEM_NT=$(run_bench_avg "mem ${NPROC}t" "$SCHED_LOG" memory run \
-            --threads="$NPROC" --memory-block-size=4K --memory-total-size=32G)
+        MEM_1T=$(run_bench_avg "mem 1t" "$SCHED_LOG" "${MEM_ARGS[@]}" --threads=1)
+        MEM_NT=$(run_bench_avg "mem ${NPROC}t" "$SCHED_LOG" "${MEM_ARGS[@]}" --threads="$NPROC")
 
         # ── Threads ──────────────────────────────────────────────────────────
         log "  --- Thread benchmarks ---"
-        THR_1T=$(run_bench_avg "thr 1t" "$SCHED_LOG" threads run \
-            --threads=1 --thread-locks=1)
-        THR_NT=$(run_bench_avg "thr ${NPROC}t" "$SCHED_LOG" threads run \
-            --threads="$NPROC" --thread-locks=1)
+        THR_1T=$(run_bench_avg "thr 1t" "$SCHED_LOG" "${THR_ARGS[@]}" --threads=1)
+        THR_NT=$(run_bench_avg "thr ${NPROC}t" "$SCHED_LOG" "${THR_ARGS[@]}" --threads="$NPROC")
 
         # ── End power measurement ─────────────────────────────────────────────
         AVG_WATTS=$(power_end "$SCHED_LOG")
@@ -502,15 +523,15 @@ main() {
 
         # ── Stop scheduler and prepare for next iteration ────────────────────
         # Only kill if we actually started one; "default" runs on the kernel scheduler.
-        if [[ "$SCHED" != "default" ]]; then
+        if [[ -n "$CMD" ]]; then
             stop_all_schedulers
         fi
 
         # Append row to CSV
-        echo "$SCHED,$CPU_1T,$CPU_NT,$MEM_1T,$MEM_NT,$THR_1T,$THR_NT,$IDLE_WATTS,$AVG_WATTS,OK" \
+        echo "$LABEL,$CPU_1T,$CPU_NT,$MEM_1T,$MEM_NT,$THR_1T,$THR_NT,$IDLE_WATTS,$AVG_WATTS,OK" \
             >>"$SUMMARY_FILE"
 
-        log "  Done with $SCHED."
+        log "  Done with $LABEL."
         log ""
     done
 
