@@ -21,6 +21,7 @@ declare -A SCHEDULERS=(
     [scx_cake]="scx_cake"
     # Battery saving profile
     [scx_cake_legacy]="scx_cake --profile legacy"
+    [scx_cake_legacy]="scx_cake --profile battery"
     [scx_central]="scx_central"
     # Task-to-CPU locality
     [scx_cosmos]="scx_cosmos"
