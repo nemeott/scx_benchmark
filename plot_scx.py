@@ -20,14 +20,13 @@ import seaborn as sns
 # Metric labels
 # ---------------------------------------------------------------------------
 
-# Canonical short names used throughout this script.
-# The thread-count suffix is resolved dynamically from the log labels so we
-# don't hardcode "8t" — whatever NPROC was on the benchmark machine is fine.
 _METRIC_BASES = ["cpu", "mem", "thr"]  # order preserved in output
 
 IDLE_POWER_LABEL = "Idle W"
 POWER_LABEL = "Avg W"
 POWER_BASE_LABEL = "Avg"
+
+PPW_LABEL = "Score/W"
 
 
 def _display_label(log_label: str) -> str:
@@ -118,7 +117,6 @@ def parse_log(log_path: Path) -> tuple[dict[str, list[float]], float | None, flo
         print(f"  WARN  cannot read {log_path}: {exc}")
         return None
 
-    # --- sysbench sections ---------------------------------------------------
     parts = _SECTION_RE.split(text)
     # parts = [preamble, label1, body1, label2, body2, ...]
 
@@ -261,11 +259,95 @@ def main(argv: list[str]) -> None:
     # ------------------------------------------------------------------
     first_sched = next(iter(all_data.values()))
     n_iter = len(first_sched[metrics[0]])
+    # table_metrics starts without Score/W; it is appended in the heatmap
+    # section below once normalisation has been computed.
     table_metrics = metrics + power_metrics
 
     print(f"\n## Benchmark Results (Mean ± StdDev, n={n_iter})")
     print("Values flagged with `*` have high variance (CV > 10%).\n")
+    # Header and rows are printed after Score/W is appended to table_metrics
+    # in the heatmap section below.
 
+    # ------------------------------------------------------------------
+    # Heatmap
+    # ------------------------------------------------------------------
+    # Column types:
+    #   throughput metrics  — higher = better → no inversion
+    #   power columns       — lower  = better → invert
+    #   Score/W             — derived after normalisation; higher = better
+    heatmap_metrics = metrics + power_metrics
+
+    # Columns to invert (lower raw value = better performance)
+    invert_cols = {m for m in power_metrics if m in (IDLE_POWER_LABEL, POWER_LABEL)}
+
+    mean_matrix = np.array(
+        [
+            [
+                (all_stats[s][m]["mean"] if all_stats[s][m]["mean"] is not None else float("nan"))
+                for m in heatmap_metrics
+            ]
+            for s in schedulers
+        ],
+    )
+
+    col_min = np.where(np.all(np.isnan(mean_matrix), axis=0), 0.0, np.nanmin(mean_matrix, axis=0))
+    col_max = np.where(np.all(np.isnan(mean_matrix), axis=0), 1.0, np.nanmax(mean_matrix, axis=0))
+    col_range = np.where((col_max - col_min) == 0, 1.0, col_max - col_min)
+    norm = (mean_matrix - col_min) / col_range
+
+    for j, m in enumerate(heatmap_metrics):
+        if m in invert_cols:
+            norm[:, j] = 1.0 - norm[:, j]
+
+    # Score/W: mean of normalised throughput columns (not power) divided by
+    # avg_watts.  Normalised scores are already on the same 0-1 scale so
+    # summing them is meaningful; dividing by watts gives efficiency.
+    # Computed here, after normalisation, because the normalised values are
+    # what make the sum unit-agnostic.
+    throughput_col_indices = [j for j, m in enumerate(heatmap_metrics) if m in metrics]
+    score_per_watt: list[float | None] = []
+    for i, sched in enumerate(schedulers):
+        w = all_stats[sched][POWER_LABEL]["mean"]
+        if w is not None and w > 0:
+            norm_scores = norm[i, throughput_col_indices]
+            spw = float(np.nanmean(norm_scores)) / w
+            score_per_watt.append(round(spw, 6))
+        else:
+            score_per_watt.append(None)
+
+    has_ppw = any(v is not None for v in score_per_watt)
+
+    # Normalise Score/W column for heatmap colouring and append to matrices
+    if has_ppw:
+        spw_col = np.array([v if v is not None else float("nan") for v in score_per_watt])
+        spw_min = np.nanmin(spw_col) if not np.all(np.isnan(spw_col)) else 0.0
+        spw_max = np.nanmax(spw_col) if not np.all(np.isnan(spw_col)) else 1.0
+        spw_range = spw_max - spw_min if spw_max != spw_min else 1.0
+        spw_norm = (spw_col - spw_min) / spw_range
+
+        heatmap_metrics = heatmap_metrics + [PPW_LABEL]
+        mean_matrix = np.column_stack([mean_matrix, spw_col])
+        norm = np.column_stack([norm, spw_norm])
+
+        # Also add Score/W to the markdown table
+        table_metrics = table_metrics + [PPW_LABEL]
+        for i, sched in enumerate(schedulers):
+            all_stats[sched][PPW_LABEL] = {"mean": score_per_watt[i], "std": 0.0, "cv": 0.0}
+
+    annot_matrix = np.empty(mean_matrix.shape, dtype=object)
+    for j, m in enumerate(heatmap_metrics):
+        for i in range(len(schedulers)):
+            v = mean_matrix[i, j]
+            if np.isnan(v):
+                annot_matrix[i, j] = "N/A"
+            elif m in (IDLE_POWER_LABEL, POWER_LABEL):
+                annot_matrix[i, j] = f"{v:.2f}W"
+            elif m == PPW_LABEL:
+                annot_matrix[i, j] = f"{v:.4f}"
+            else:
+                annot_matrix[i, j] = f"{v:.2f}"
+
+    # Print markdown table now that table_metrics is finalised
     col_w = max(len(m) for m in table_metrics) + 12
     sched_w = max(len(s) for s in schedulers) + 2
 
@@ -278,55 +360,16 @@ def main(argv: list[str]) -> None:
         cells = []
         for m in table_metrics:
             s = all_stats[sched][m]
+            v = s["mean"]
             if m in (IDLE_POWER_LABEL, POWER_LABEL):
-                cell = f"{s['mean']:.2f} W" if s["mean"] is not None else "N/A"
+                cell = f"{v:.2f} W" if v is not None else "N/A"
+            elif m == PPW_LABEL:
+                cell = f"{v:.4f}" if v is not None else "N/A"
             else:
                 flag = "*" if s["cv"] > CV_THRESHOLD else " "
-                cell = f"{s['mean']:>8.2f} ± {s['std']:>6.2f}{flag}"
+                cell = f"{v:>8.2f} ± {s['std']:>6.2f}{flag}"
             cells.append(cell)
         print(f"| **{sched}**{'':<{sched_w - len(sched) - 2}} | " + " | ".join(f"{c:^{col_w}}" for c in cells) + " |")
-
-    # ------------------------------------------------------------------
-    # Heatmap
-    # ------------------------------------------------------------------
-    # Performance metrics: higher = better → normalise 0 (worst) to 1 (best)
-    # Power column:        lower  = better → invert normalisation
-    heatmap_metrics = metrics + power_metrics
-
-    mean_matrix = np.array(
-        [
-            [
-                (all_stats[s][m]["mean"] if all_stats[s][m]["mean"] is not None else float("nan"))
-                for m in heatmap_metrics
-            ]
-            for s in schedulers
-        ],
-    )
-
-    col_min = np.nanmin(mean_matrix, axis=0)
-    col_max = np.nanmax(mean_matrix, axis=0)
-    col_range = np.where((col_max - col_min) == 0, 1.0, col_max - col_min)
-    norm = (mean_matrix - col_min) / col_range
-
-    # Invert the power columns so that lower watts → brighter (better) colour
-    if has_idle_power:
-        idle_col = heatmap_metrics.index(IDLE_POWER_LABEL)
-        norm[:, idle_col] = 1.0 - norm[:, idle_col]
-    if has_power:
-        power_col = heatmap_metrics.index(POWER_LABEL)
-        norm[:, power_col] = 1.0 - norm[:, power_col]
-
-    # Format annotation strings: watts get a "W" suffix, others plain floats
-    annot_matrix = np.empty(mean_matrix.shape, dtype=object)
-    for j, m in enumerate(heatmap_metrics):
-        for i in range(len(schedulers)):
-            v = mean_matrix[i, j]
-            if np.isnan(v):
-                annot_matrix[i, j] = "N/A"
-            elif m in (IDLE_POWER_LABEL, POWER_LABEL):
-                annot_matrix[i, j] = f"{v:.2f}W"
-            else:
-                annot_matrix[i, j] = f"{v:.2f}"
 
     fig, ax = plt.subplots(figsize=(max(14, len(heatmap_metrics) * 2), max(8, len(schedulers) * 0.55)))
     sns.heatmap(
