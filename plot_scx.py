@@ -1,7 +1,7 @@
-"""scx_plot.py  —  Parse SCX benchmark logs and generate a comparison heatmap.
+"""plot_scx.py  —  Parse SCX benchmark logs and generate a comparison heatmap.
 
 Usage:
-    python scx_plot.py <results_dir> [output_image]
+    python plot_scx.py <results_dir> [output_image]
 
     results_dir   Directory produced by the benchmark script (contains *.log files).
     output_image  Optional path for the heatmap PNG.
